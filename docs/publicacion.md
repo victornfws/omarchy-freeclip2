@@ -4,7 +4,7 @@ Requisitos que pide el marketplace y cómo los cumple este repo:
 
 | Requisito | Estado |
 |---|---|
-| Repo público en la raíz de GitHub | ⬜ falta crear |
+| Repo público en la raíz de GitHub | ✅ https://github.com/victornfws/omarchy-freeclip2 |
 | `manifest.json` en la raíz | ✅ |
 | README raíz con instalación y desinstalación | ✅ |
 | Licencia en la raíz | ✅ MIT |
@@ -22,7 +22,7 @@ Requisitos que pide el marketplace y cómo los cumple este repo:
 4. Crear el repo en GitHub y empujar.
 5. Probar la instalación real, sin symlink:
    ```bash
-   omarchy plugin add https://github.com/<tu-usuario>/omarchy-freeclip2 --enable
+   omarchy plugin add https://github.com/victornfws/omarchy-freeclip2 --enable
    cd ~/.config/omarchy/plugins/io.github.<tu-usuario>.freeclip2 && ./setup
    ```
 
@@ -32,7 +32,7 @@ Requisitos que pide el marketplace y cómo los cumple este repo:
 cat > /tmp/omarchy-plugin-submission.md <<'BODY'
 ### Repository URL
 
-https://github.com/<tu-usuario>/omarchy-freeclip2
+https://github.com/victornfws/omarchy-freeclip2
 
 ### Category
 
