@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""freeclipd — daemon del plugin HUAWEI FreeClip 2 para Omarchy.
+
+Habla el protocolo SPP de Huawei por RFCOMM para leer y escribir lo que la
+aplicación del teléfono controla y BlueZ no expone: batería por componente,
+ecualizador y gestos.
+
+Publica un snapshot en JSON por líneas sobre un socket Unix y acepta comandos
+por el mismo canal. El QML solo pinta y manda comandos.
+
+Los IDs de comando vienen de OpenFreebuds (GPL-3.0, driver
+`OfbDriverHuaweiFreeClip2`). Son constantes del protocolo, verificadas contra
+esta unidad con `tools/explore.py`.
+
+Uso:
+    freeclipd                  # servicio (bajo systemd)
+    freeclipd --once           # imprime un snapshot y sale (diagnóstico)
+    freeclipd --socket /ruta   # socket alternativo
+
+Entorno:
+    FREECLIP2_MAC      MAC del dispositivo; si falta, se busca por nombre
+    FREECLIP2_SOCKET   ruta del socket
+    FREECLIP2_POLL     segundos entre consultas de batería (default 30)
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import queue
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+VERSION = "0.2.0"
+
+DEVICE_NAME_HINT = "FreeClip"
+DEFAULT_CHANNEL = 1
+FRAME_START = 0x5A
+
+# --- Comandos del protocolo -------------------------------------------------
+CMD_BATTERY_READ = b"\x01\x08"
+CMD_BATTERY_NOTIFY = b"\x01\x27"
+
+CMD_EQ_READ = b"\x2b\x4a"
+CMD_EQ_WRITE = b"\x2b\x49"
+
+CMD_DOUBLE_TAP_READ = b"\x01\x20"
+CMD_DOUBLE_TAP_WRITE = b"\x01\x1f"
+CMD_TRIPLE_TAP_READ = b"\x01\x26"
+CMD_TRIPLE_TAP_WRITE = b"\x01\x25"
+CMD_LONG_TAP_READ = b"\x2b\x17"
+CMD_LONG_TAP_WRITE = b"\x2b\x16"
+CMD_SWIPE_READ = b"\x2b\x1f"
+CMD_SWIPE_WRITE = b"\x2b\x1e"
+CMD_AUTO_PAUSE_READ = b"\x2b\x11"
+CMD_AUTO_PAUSE_WRITE = b"\x2b\x10"
+CMD_DUAL_CONNECT_READ = b"\x2b\x2f"
+CMD_DUAL_LIST = b"\x2b\x31"
+CMD_IN_EAR_READ = b"\x2b\x25"
+CMD_IN_EAR_STATE = b"\x2b\x03"
+CMD_DUAL_CONNECT_WRITE = b"\x2b\x2e"
+
+# Presets de EQ confirmados en esta unidad (BTFT0027). El 2 que documenta la
+# referencia no aparece: aquí el cuarto preset es el 10.
+# Presets que en esta unidad provocan cortes audibles en el audio A2DP.
+# Observado en uso real: "Agudos" y "Motivación" cortan; "Predeterminado" y
+# "Voces" no. El resto de la cadena es idéntico, así que se atribuye al
+# procesado del preset en los audífonos, no al enlace.
+EQ_GLITCHY_PRESETS = {3, 10}
+
+EQ_PRESET_LABELS = {
+    1: "Predeterminado",
+    2: "Motivación",
+    3: "Agudos",
+    9: "Voces",
+    10: "Motivación",
+}
+
+# Acciones de toque. El mapa es del proyecto de referencia; aquí solo se ofrecen
+# las que el dispositivo anuncia en el parámetro de opciones disponibles.
+TAP_ACTIONS = {
+    -1: "Desactivado",
+    0: "Asistente de voz",
+    1: "Reproducir / pausa",
+    2: "Siguiente",
+    7: "Anterior",
+    10: "Cambiar modo de ruido",
+    18: "Subir volumen",
+    19: "Bajar volumen",
+}
+
+SWIPE_ACTIONS = {
+    -1: "Desactivado",
+    0: "Volumen",
+}
+
+# Gestos que se pueden leer y escribir, con su comando de lectura/escritura.
+GESTURES = {
+    "double": (CMD_DOUBLE_TAP_READ, CMD_DOUBLE_TAP_WRITE, "Doble toque", TAP_ACTIONS),
+    "triple": (CMD_TRIPLE_TAP_READ, CMD_TRIPLE_TAP_WRITE, "Triple toque", TAP_ACTIONS),
+    "long": (CMD_LONG_TAP_READ, CMD_LONG_TAP_WRITE, "Toque largo", TAP_ACTIONS),
+    "swipe": (CMD_SWIPE_READ, CMD_SWIPE_WRITE, "Deslizar", SWIPE_ACTIONS),
+}
+
+CONNECT_RETRY_SECONDS = 5.0
+SOCKET_BACKLOG = 8
+REQUEST_TIMEOUT = 4.0
+# Los audífonos cierran el SPP tras ~10 s sin tráfico: con 20 s se producía un
+# bucle de reconexión (54 en 20 min). Este sondeo también hace de keepalive,
+# así que tiene que quedarse cómodamente por debajo del corte.
+IN_EAR_POLL_SECONDS = 6.0
+CONFIG_PATH = os.path.expanduser("~/.config/freeclip2/config.json")
+
+
+def log(message: str) -> None:
+    print(f"[freeclipd] {message}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Protocolo: framing, CRC y TLVs
+# --------------------------------------------------------------------------
+
+_CRC_TABLE: list[int] = []
+for _i in range(256):
+    _crc = _i << 8
+    for _ in range(8):
+        _crc = ((_crc << 1) ^ 0x1021) if (_crc & 0x8000) else (_crc << 1)
+    _CRC_TABLE.append(_crc & 0xFFFF)
+
+
+def crc16_xmodem(data: bytes) -> int:
+    crc = 0x0000
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFF) ^ _CRC_TABLE[((crc >> 8) ^ byte) & 0xFF]
+    return crc
+
+
+def build_frame(cmd: bytes, params: bytes = b"") -> bytes:
+    body = b"\x00" + cmd + params
+    frame = bytes([FRAME_START]) + len(body).to_bytes(2, "big") + body
+    return frame + crc16_xmodem(frame).to_bytes(2, "big")
+
+
+def tlv(tlv_type: int, value: bytes = b"") -> bytes:
+    """Un parámetro TLV. Los bytes se interpretan como enteros con signo."""
+    return bytes([tlv_type, len(value)]) + value
+
+
+def tlv_signed(tlv_type: int, value: int) -> bytes:
+    return tlv(tlv_type, value.to_bytes(1, "big", signed=True))
+
+
+def parse_tlvs(payload: bytes) -> dict[int, bytes]:
+    params: dict[int, bytes] = {}
+    i = 0
+    while i + 2 <= len(payload):
+        tlv_type = payload[i]
+        tlv_len = payload[i + 1]
+        i += 2
+        if i + tlv_len > len(payload):
+            raise ValueError(f"TLV 0x{tlv_type:02X} truncado")
+        params[tlv_type] = payload[i : i + tlv_len]
+        i += tlv_len
+    return params
+
+
+def param_int(params: dict[int, bytes], key: int) -> int | None:
+    value = params.get(key)
+    if value and len(value) == 1:
+        return int.from_bytes(value, "big", signed=True)
+    return None
+
+
+def param_ints(params: dict[int, bytes], key: int) -> list[int]:
+    value = params.get(key) or b""
+    return list(int.from_bytes(bytes([b]), "big", signed=True) for b in value)
+
+
+def decode_battery(payload: bytes) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    try:
+        params = parse_tlvs(payload)
+    except ValueError:
+        return result
+    overall = params.get(1)
+    if overall and len(overall) >= 1:
+        result["overall"] = overall[0]
+    parts = params.get(2)
+    if parts and len(parts) >= 3:
+        # Un 0 significa "no conectado ahora mismo", no "0%".
+        result["left"] = parts[0] or None
+        result["right"] = parts[1] or None
+        result["case"] = parts[2] or None
+    flags = params.get(3)
+    if flags:
+        result["charging"] = 0x01 in flags
+    return result
+
+
+class FrameReader:
+    """Reensambla frames de un stream RFCOMM."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def feed(self, chunk: bytes) -> list[tuple[bytes, bytes]]:
+        self.buf.extend(chunk)
+        frames: list[tuple[bytes, bytes]] = []
+        while True:
+            idx = self.buf.find(FRAME_START)
+            if idx < 0:
+                self.buf.clear()
+                return frames
+            if idx > 0:
+                del self.buf[:idx]
+            if len(self.buf) < 5:
+                return frames
+            body_len = int.from_bytes(self.buf[1:3], "big")
+            if not (3 <= body_len <= 1024):
+                del self.buf[:1]
+                continue
+            total = body_len + 5
+            if len(self.buf) < total:
+                return frames
+            frame = bytes(self.buf[:total])
+            del self.buf[:total]
+            if crc16_xmodem(frame[:-2]) != int.from_bytes(frame[-2:], "big"):
+                log(f"frame con CRC inválido descartado: {frame.hex(' ')}")
+                continue
+            body = frame[3:-2]
+            frames.append((body[1:3], body[3:]))
+
+
+# --------------------------------------------------------------------------
+# Estado compartido
+# --------------------------------------------------------------------------
+
+
+class StateStore:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] = {
+            "version": VERSION,
+            "device": {"address": "", "connected": False},
+            "battery": None,
+            "settings": None,
+            "inEar": None,
+            "autoPause": True,
+            "spp": {"state": "starting", "channel": DEFAULT_CHANNEL, "lastError": None},
+        }
+        self._subscribers: list[queue.Queue] = []
+
+    def update(self, **sections: Any) -> None:
+        with self._lock:
+            for key, value in sections.items():
+                if isinstance(value, dict) and isinstance(self._state.get(key), dict):
+                    self._state[key].update(value)
+                else:
+                    self._state[key] = value
+            snapshot = json.loads(json.dumps(self._state))
+            subscribers = list(self._subscribers)
+        payload = json.dumps({"event": "state", "state": snapshot})
+        for sub in subscribers:
+            try:
+                sub.put_nowait(payload)
+            except queue.Full:
+                pass
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self._state))
+
+    def subscribe(self) -> queue.Queue:
+        sub: queue.Queue = queue.Queue(maxsize=16)
+        with self._lock:
+            self._subscribers.append(sub)
+        return sub
+
+    def unsubscribe(self, sub: queue.Queue) -> None:
+        with self._lock:
+            if sub in self._subscribers:
+                self._subscribers.remove(sub)
+
+
+# --------------------------------------------------------------------------
+# Enlace SPP con petición/respuesta
+# --------------------------------------------------------------------------
+
+
+class SppLink:
+    def __init__(self, address: str, channel: int, store: StateStore) -> None:
+        self.address = address
+        self.channel = channel
+        self.store = store
+        self.poll_seconds = float(os.environ.get("FREECLIP2_POLL", "30"))
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self._send_lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._pending: dict[bytes, bytes] = {}
+        # `2b 31` responde una vez por dispositivo; request() solo guarda la
+        # última, así que la lista necesita su propio acumulador.
+        self._collecting: bytes | None = None
+        self._collected: list[bytes] = []
+        self._paused_by_us = False
+        self.auto_pause = True
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ---- ciclo de vida ----
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._session()
+            except Exception as exc:  # noqa: BLE001 - ningún frame raro debe tumbar el daemon
+                log(f"error de sesión: {exc!r}")
+                self.store.update(spp={"state": "error", "lastError": str(exc)})
+            if self._stop.is_set():
+                return
+            if self.store.snapshot().get("spp", {}).get("state") != "error":
+                self.store.update(
+                    device={"connected": False}, spp={"state": "disconnected"}
+                )
+            self._stop.wait(CONNECT_RETRY_SECONDS)
+
+    def _session(self) -> None:
+        self.store.update(spp={"state": "connecting", "channel": self.channel, "lastError": None})
+        sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+        try:
+            sock.settimeout(8.0)
+            sock.connect((self.address, self.channel))
+        except OSError as exc:
+            sock.close()
+            message = (
+                "canal de control ocupado por otro dispositivo (¿el teléfono?)"
+                if exc.errno == errno.EBUSY
+                else str(exc)
+            )
+            log(f"conexión SPP fallida: {message}")
+            self.store.update(
+                spp={"state": "disconnected", "lastError": message, "channel": self.channel}
+            )
+            return
+
+        log(f"SPP conectado a {self.address} canal {self.channel}")
+        # Un enlace nuevo invalida lo que sabíamos del sensor de uso.
+        self.store.update(inEar=None)
+        self._sock = sock
+        self.store.update(
+            device={"connected": True, "address": self.address},
+            spp={"state": "connected", "lastError": None},
+        )
+        reader = FrameReader()
+        try:
+            sock.settimeout(None)
+            self._send(CMD_BATTERY_READ)
+            threading.Thread(target=self._refresh_settings, daemon=True).start()
+            threading.Thread(target=self._in_ear_loop, daemon=True).start()
+            next_poll = time.monotonic() + self.poll_seconds
+            while not self._stop.is_set():
+                wait = max(0.2, next_poll - time.monotonic())
+                ready, _, _ = select.select([sock], [], [], wait)
+                if ready:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        log("el dispositivo cerró el SPP")
+                        return
+                    for cmd, payload in reader.feed(chunk):
+                        self._dispatch(cmd, payload)
+                if time.monotonic() >= next_poll:
+                    self._send(CMD_BATTERY_READ)
+                    next_poll = time.monotonic() + self.poll_seconds
+        finally:
+            self._sock = None
+            with self._cond:
+                self._pending.clear()
+                self._cond.notify_all()
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _dispatch(self, cmd: bytes, payload: bytes) -> None:
+        if cmd == CMD_IN_EAR_READ:
+            # Llega solo, sin pedirlo, en cuanto cambia el sensor de uso.
+            self._in_ear_from_payload(payload)
+            return
+        if cmd == CMD_IN_EAR_STATE:
+            # Variante con el estado en los parámetros 8/9.
+            try:
+                params = parse_tlvs(payload)
+            except ValueError:
+                return
+            value = param_int(params, 8)
+            if value is None:
+                value = param_int(params, 9)
+            if value is not None:
+                in_ear = value == 1
+                self._apply_in_ear(in_ear, in_ear)
+            return
+        if cmd in (CMD_BATTERY_READ, CMD_BATTERY_NOTIFY):
+            battery = decode_battery(payload)
+            if battery:
+                battery["updated"] = time.time()
+                self.store.update(battery=battery)
+            return
+        with self._cond:
+            if self._collecting == cmd:
+                self._collected.append(payload)
+            self._pending[cmd] = payload
+            self._cond.notify_all()
+
+    # ---- transporte ----
+
+    def _send(self, cmd: bytes, params: bytes = b"") -> None:
+        sock = self._sock
+        if sock is None:
+            raise OSError("sin conexión SPP")
+        with self._send_lock:
+            sock.sendall(build_frame(cmd, params))
+
+    def request(
+        self, cmd: bytes, params: bytes = b"", timeout: float = REQUEST_TIMEOUT,
+        quiet: bool = False,
+    ) -> bytes | None:
+        """Envía y espera la respuesta a ese mismo comando."""
+        with self._cond:
+            self._pending.pop(cmd, None)
+        self._send(cmd, params)
+        with self._cond:
+            got = self._cond.wait_for(lambda: cmd in self._pending, timeout)
+            if not got:
+                if not quiet:
+                    log(f"sin respuesta a {cmd.hex(' ')} en {timeout}s")
+                return None
+            return self._pending.pop(cmd)
+
+    def collect(self, cmd: bytes, params: bytes = b"", timeout: float = 2.5) -> list[bytes]:
+        """Reúne varias respuestas al mismo comando hasta agotar el tiempo."""
+        with self._cond:
+            self._collecting = cmd
+            self._collected = []
+        try:
+            self._send(cmd, params)
+            with self._cond:
+                self._cond.wait_for(lambda: False, timeout)
+                return list(self._collected)
+        finally:
+            with self._cond:
+                self._collecting = None
+
+    def read_only_params(
+        self, cmd: bytes, ids: list[int], quiet: bool = False,
+    ) -> dict[int, bytes] | None:
+        payload = self.request(cmd, b"".join(tlv(i) for i in ids), quiet=quiet)
+        if payload is None:
+            return None
+        try:
+            return parse_tlvs(payload)
+        except ValueError as exc:
+            log(f"respuesta ilegible de {cmd.hex(' ')}: {exc}")
+            return None
+
+    # ---- ajustes ----
+
+    def _refresh_settings(self) -> None:
+        try:
+            settings = self.read_settings()
+        except OSError as exc:
+            log(f"no se pudieron leer los ajustes: {exc}")
+            return
+        if settings:
+            self.store.update(settings=settings)
+
+    def read_settings(self) -> dict[str, Any] | None:
+        settings: dict[str, Any] = {}
+
+        eq = self.read_only_params(CMD_EQ_READ, list(range(1, 9)))
+        if eq is not None:
+            current = param_int(eq, 2)
+            available = param_ints(eq, 3)
+            presets = [
+                {
+                    "id": pid,
+                    "label": EQ_PRESET_LABELS.get(pid, f"Preset {pid}"),
+                    "glitchy": pid in EQ_GLITCHY_PRESETS,
+                }
+                for pid in available
+                if pid in EQ_PRESET_LABELS
+            ]
+            # El orden de la app coincide con el del teléfono.
+            order = {1: 0, 10: 1, 2: 1, 3: 2, 9: 3}
+            presets.sort(key=lambda p: order.get(p["id"], 99))
+            settings["eq"] = {"current": current, "presets": presets}
+
+        gestures: dict[str, Any] = {}
+        for key, (read_cmd, _write_cmd, label, actions) in GESTURES.items():
+            params = self.read_only_params(read_cmd, [1, 2])
+            if params is None:
+                continue
+            available = [code for code in param_ints(params, 3) if code in actions]
+            entry: dict[str, Any] = {
+                "label": label,
+                "left": param_int(params, 1),
+                "right": param_int(params, 2),
+                "options": [{"code": c, "label": actions[c]} for c in available],
+            }
+            gestures[key] = entry
+        if gestures:
+            settings["gestures"] = gestures
+
+        auto_pause = self.read_only_params(CMD_AUTO_PAUSE_READ, [1])
+        if auto_pause is not None:
+            settings["autoPause"] = bool(param_int(auto_pause, 1))
+
+        dual = self.read_only_params(CMD_DUAL_CONNECT_READ, [1])
+        if dual is not None:
+            settings["dualConnect"] = bool(param_int(dual, 1))
+
+        devices = self.read_devices()
+        if devices is not None:
+            settings["devices"] = devices
+
+        return settings or None
+
+    def _in_ear_loop(self) -> None:
+        # Paciencia con el arranque: el primer request necesita el enlace vivo.
+        self._stop.wait(1.0)
+        while not self._stop.is_set() and self._sock is not None:
+            try:
+                self.poll_in_ear()
+            except OSError:
+                return
+            self._stop.wait(IN_EAR_POLL_SECONDS)
+
+    def set_auto_pause(self, value: bool) -> tuple[bool, str]:
+        self.auto_pause = value
+        if not value:
+            self._paused_by_us = False
+        self.store.update(autoPause=value)
+        config = load_config()
+        config["auto_pause"] = value
+        save_config(config)
+        return True, ""
+
+    def read_devices(self) -> list[dict[str, Any]] | None:
+        """Lista de dispositivos emparejados y cuáles están conectados.
+
+        El estado de conexión es el parámetro 5 (>0 conectado, 9 reproduciendo),
+        comprobado contra esta unidad: aquí el propio PC aparecía con 9 mientras
+        sonaba audio y el teléfono con 1.
+        """
+        frames = self.collect(CMD_DUAL_LIST, tlv(1), timeout=2.5)
+        devices: list[dict[str, Any]] = []
+        for payload in frames:
+            try:
+                params = parse_tlvs(payload)
+            except ValueError:
+                continue
+            mac = (params.get(4) or b"").hex()
+            if len(mac) < 12:
+                continue
+            name = (params.get(9) or b"").decode("utf8", "ignore").strip("\x00")
+            state = params.get(5) or b"\x00"
+            devices.append(
+                {
+                    "name": name or mac,
+                    "mac": mac,
+                    "connected": state[0] > 0,
+                    "playing": state[0] == 9,
+                }
+            )
+        devices.sort(key=lambda d: 0 if d["playing"] else (1 if d["connected"] else 2))
+        return devices or None
+
+    # ---- sensor de uso y auto pausa del lado del PC ----
+
+    def _media(self, action: str) -> None:
+        """Pausa o reanuda los reproductores MPRIS sin depender de playerctl."""
+        try:
+            listing = subprocess.run(
+                ["busctl", "--user", "--no-pager", "list", "--no-legend"],
+                capture_output=True, text=True, timeout=4, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        players = [
+            line.split()[0]
+            for line in listing.stdout.splitlines()
+            if line.startswith("org.mpris.MediaPlayer2")
+        ]
+        for player in players:
+            try:
+                subprocess.run(
+                    ["busctl", "--user", "call", player, "/org/mpris/MediaPlayer2",
+                     "org.mpris.MediaPlayer2.Player", "Pause" if action == "pause" else "Play"],
+                    capture_output=True, text=True, timeout=4, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+        if players:
+            log(f"auto pausa: {action} en {len(players)} reproductor(es)")
+
+    def _apply_in_ear(self, left: bool, right: bool) -> None:
+        previous = self.store.snapshot().get("inEar") or {}
+        any_in = left or right
+        if previous.get("left") != left or previous.get("right") != right:
+            log(f"sensor de uso: izq={int(left)} der={int(right)} auto_pausa={'on' if self.auto_pause else 'off'}")
+        self.store.update(inEar={"left": left, "right": right, "any": any_in})
+        # La primera lectura solo informa: no hay transición que atender.
+        if "any" not in previous:
+            return
+        if not self.auto_pause:
+            return
+        if previous["any"] and not any_in:
+            self._media("pause")
+            self._paused_by_us = True
+        elif not previous["any"] and any_in and self._paused_by_us:
+            self._media("play")
+            self._paused_by_us = False
+
+    def _in_ear_from_payload(self, payload: bytes) -> None:
+        try:
+            params = parse_tlvs(payload)
+        except ValueError:
+            return
+        left = param_int(params, 1)
+        right = param_int(params, 2)
+        if left is None or right is None:
+            return
+        self._apply_in_ear(left == 1, right == 1)
+
+    def poll_in_ear(self) -> None:
+        params = self.read_only_params(CMD_IN_EAR_READ, [1, 2, 3, 4], quiet=True)
+        if params is None:
+            return
+        left = param_int(params, 1)
+        right = param_int(params, 2)
+        if left is None or right is None:
+            return
+        self._apply_in_ear(left == 1, right == 1)
+
+    def set_eq(self, preset_id: int) -> tuple[bool, str]:
+        if preset_id not in EQ_PRESET_LABELS:
+            return False, f"preset desconocido: {preset_id}"
+        self.request(CMD_EQ_WRITE, tlv_signed(1, preset_id))
+        current = self.read_only_params(CMD_EQ_READ, list(range(1, 9)))
+        if current is None:
+            return False, "el dispositivo no confirmó el cambio"
+        if param_int(current, 2) != preset_id:
+            return False, "el dispositivo no aplicó el preset"
+        self._refresh_settings()
+        return True, ""
+
+    def set_gesture(self, gesture: str, side: str, code: int) -> tuple[bool, str]:
+        if gesture not in GESTURES:
+            return False, f"gesto desconocido: {gesture}"
+        read_cmd, write_cmd, _label, actions = GESTURES[gesture]
+        if code not in actions:
+            return False, f"acción desconocida: {code}"
+        if side not in ("left", "right"):
+            return False, f"lado desconocido: {side}"
+        p_type = 1 if side == "left" else 2
+        payload = b""
+        if gesture == "swipe":
+            # El gesto de deslizar guarda el mismo valor en los dos parámetros.
+            payload = tlv_signed(1, code) + tlv_signed(2, code)
+        else:
+            payload = tlv_signed(p_type, code)
+        self.request(write_cmd, payload)
+        after = self.read_only_params(read_cmd, [1, 2])
+        if after is None:
+            return False, "el dispositivo no confirmó el cambio"
+        if param_int(after, p_type) != code:
+            return False, "el dispositivo no aplicó la acción"
+        self._refresh_settings()
+        return True, ""
+
+    def toggle_flag(self, flag: str, value: bool) -> tuple[bool, str]:
+        if flag == "autoPause":
+            read_cmd, write_cmd = CMD_AUTO_PAUSE_READ, CMD_AUTO_PAUSE_WRITE
+        elif flag == "dualConnect":
+            read_cmd, write_cmd = CMD_DUAL_CONNECT_READ, CMD_DUAL_CONNECT_WRITE
+        else:
+            return False, f"ajuste desconocido: {flag}"
+        self.request(write_cmd, tlv_signed(1, 1 if value else 0))
+        after = self.read_only_params(read_cmd, [1])
+        if after is None:
+            return False, "el dispositivo no confirmó el cambio"
+        self.store.update(settings={flag: bool(param_int(after, 1))})
+        return True, ""
+
+
+# --------------------------------------------------------------------------
+# Servidor de socket
+# --------------------------------------------------------------------------
+
+
+class Server:
+    def __init__(self, path: str, store: StateStore, link: SppLink) -> None:
+        self.path = path
+        self.store = store
+        self.link = link
+        self._stop = threading.Event()
+
+    def run(self) -> None:
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(self.path)
+        os.chmod(self.path, 0o600)
+        server.listen(SOCKET_BACKLOG)
+        server.settimeout(1.0)
+        log(f"escuchando en {self.path}")
+        try:
+            while not self._stop.is_set():
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self._client, args=(conn,), daemon=True).start()
+        finally:
+            server.close()
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+    def _client(self, conn: socket.socket) -> None:
+        sub = self.store.subscribe()
+        conn.settimeout(None)
+        try:
+            conn.sendall(
+                (json.dumps({"event": "state", "state": self.store.snapshot()}) + "\n").encode()
+            )
+            stream = conn.makefile("rwb")
+
+            def pump() -> None:
+                while True:
+                    try:
+                        line = sub.get(timeout=1.0)
+                    except queue.Empty:
+                        continue
+                    try:
+                        conn.sendall((line + "\n").encode())
+                    except OSError:
+                        return
+
+            threading.Thread(target=pump, daemon=True).start()
+
+            for raw in stream:
+                try:
+                    request = json.loads(raw)
+                except json.JSONDecodeError:
+                    conn.sendall(b'{"ok":false,"error":"json invalido"}\n')
+                    continue
+                reply = self._command(request)
+                conn.sendall((json.dumps(reply) + "\n").encode())
+        except OSError:
+            pass
+        finally:
+            self.store.unsubscribe(sub)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _command(self, request: dict[str, Any]) -> dict[str, Any]:
+        cmd = request.get("cmd")
+        reply: dict[str, Any] = {"id": request.get("id")}
+        try:
+            if cmd == "status":
+                reply.update(ok=True, state=self.store.snapshot())
+            elif cmd == "refresh_settings":
+                settings = self.link.read_settings()
+                if settings:
+                    self.store.update(settings=settings)
+                reply.update(ok=settings is not None)
+            elif cmd == "set_eq":
+                ok, error = self.link.set_eq(int(request.get("preset", -999)))
+                reply.update(ok=ok, error=error or None)
+            elif cmd == "set_gesture":
+                ok, error = self.link.set_gesture(
+                    str(request.get("gesture", "")),
+                    str(request.get("side", "")),
+                    int(request.get("code", -999)),
+                )
+                reply.update(ok=ok, error=error or None)
+            elif cmd == "simulate_in_ear":
+                # Solo para diagnóstico: fuerza una transición del sensor de uso
+                # sin quitarte los audífonos y comprueba el auto pausa.
+                self.link._apply_in_ear(
+                    bool(request.get("left")), bool(request.get("right"))
+                )
+                reply.update(ok=True, state={"inEar": self.store.snapshot().get("inEar")})
+            elif cmd == "set_auto_pause":
+                ok, error = self.link.set_auto_pause(bool(request.get("value")))
+                reply.update(ok=ok, error=error or None)
+            elif cmd == "set_flag":
+                ok, error = self.link.toggle_flag(
+                    str(request.get("flag", "")), bool(request.get("value"))
+                )
+                reply.update(ok=ok, error=error or None)
+            else:
+                reply.update(ok=False, error=f"comando desconocido: {cmd!r}")
+        except OSError as exc:
+            reply.update(ok=False, error=str(exc))
+        return reply
+
+
+# --------------------------------------------------------------------------
+# Arranque
+# --------------------------------------------------------------------------
+
+
+def load_config() -> dict[str, Any]:
+    try:
+        with open(CONFIG_PATH, encoding="utf8") as handle:
+            data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_config(config: dict[str, Any]) -> None:
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf8") as handle:
+            json.dump(config, handle, indent=2)
+            handle.write("\n")
+    except OSError as exc:
+        log(f"no se pudo guardar la configuración: {exc}")
+
+
+def find_device() -> str:
+    override = os.environ.get("FREECLIP2_MAC", "").strip()
+    if override:
+        return override
+    try:
+        proc = subprocess.run(
+            ["bluetoothctl", "devices"], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    for line in proc.stdout.splitlines():
+        parts = line.split(maxsplit=2)
+        if len(parts) == 3 and DEVICE_NAME_HINT.lower() in parts[2].lower():
+            return parts[1]
+    return ""
+
+
+def default_socket_path() -> str:
+    env = os.environ.get("FREECLIP2_SOCKET", "").strip()
+    if env:
+        return env
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    base = runtime if runtime else "/tmp"
+    return os.path.join(base, "freeclip2.sock")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Daemon del plugin HUAWEI FreeClip 2")
+    ap.add_argument("--once", action="store_true", help="imprime un snapshot y sale")
+    ap.add_argument("--socket", default=None, help="ruta del socket Unix")
+    ap.add_argument("--channel", type=int, default=DEFAULT_CHANNEL)
+    args = ap.parse_args()
+
+    address = find_device()
+    if not address:
+        log("no se encontró un dispositivo FreeClip emparejado (¿bonding hecho?)")
+        return 1
+
+    store = StateStore()
+    store.update(device={"address": address})
+    link = SppLink(address, args.channel, store)
+    link.auto_pause = bool(load_config().get("auto_pause", True))
+    store.update(autoPause=link.auto_pause)
+
+    if args.once:
+        link.poll_seconds = 30.0
+        thread = threading.Thread(target=link.run, daemon=True)
+        thread.start()
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            snapshot = store.snapshot()
+            if snapshot.get("battery") and snapshot.get("settings"):
+                break
+            if snapshot["spp"]["state"] == "error":
+                break
+            time.sleep(0.25)
+        print(json.dumps(store.snapshot(), indent=2, ensure_ascii=False))
+        link.stop()
+        return 0 if store.snapshot().get("battery") else 2
+
+    path = args.socket or default_socket_path()
+    stop = threading.Event()
+
+    # Un solo daemon por socket. El canal RFCOMM es exclusivo: dos instancias no
+    # se reparten la conexión, una le quita el canal a la otra y ambas fallan con
+    # EBUSY. El lock convierte ese fallo silencioso en un arranque que se niega.
+    lock_handle = open(path + ".lock", "w")
+    try:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("ya hay un freeclipd corriendo para este socket; no se arranca otro")
+        lock_handle.close()
+        return 0
+
+    threading.Thread(target=link.run, daemon=True).start()
+    server = Server(path, store, link)
+    log(f"dispositivo {address}, versión {VERSION}")
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        link.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

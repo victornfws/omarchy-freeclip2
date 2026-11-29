@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Instala el daemon de usuario del plugin FreeClip 2.
+#
+# `omarchy plugin add` clona archivos y activa el plugin, pero nunca ejecuta
+# hooks de instalación: el servicio hay que instalarlo aparte, y de eso se
+# encarga este script.
+#
+# Uso:  ./setup
+#       ./setup --autostart     # además lo arranca ya (por defecto: sí)
+
+set -euo pipefail
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+UNIT_SRC="$HERE/daemon/freeclip2.service"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT_DST="$UNIT_DIR/freeclip2.service"
+DAEMON="$HERE/daemon/freeclipd"
+
+say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+warn() { printf '\033[33m  ! %s\033[0m\n' "$*"; }
+
+if [[ ! -x "$DAEMON" ]]; then
+  chmod +x "$DAEMON"
+fi
+if [[ ! -x "$HERE/tools/probe.py" ]]; then
+  chmod +x "$HERE/tools/probe.py" 2>/dev/null || true
+fi
+
+say "Comprobando dependencias"
+missing=0
+for cmd in python3 bluetoothctl systemctl; do
+  if command -v "$cmd" >/dev/null 2>&1; then
+    echo "  ok: $cmd"
+  else
+    warn "falta: $cmd"
+    missing=1
+  fi
+done
+[[ $missing -eq 0 ]] || { echo "Instala lo que falta y vuelve a intentarlo." >&2; exit 1; }
+
+say "Verificando que python3 puede hablar RFCOMM"
+if ! python3 - <<'PY'
+import socket, sys
+try:
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+    s.close()
+except Exception as exc:
+    print(f"  RFCOMM no disponible: {exc}", file=sys.stderr)
+    sys.exit(1)
+print("  ok: AF_BLUETOOTH + BTPROTO_RFCOMM")
+PY
+then
+  echo "Este kernel/Python no expone sockets Bluetooth. Se aborta." >&2
+  exit 1
+fi
+
+say "Verificando el bonding con los audífonos"
+address="$("$DAEMON" --once 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("device",{}).get("address",""))' 2>/dev/null || true)"
+if [[ -z "$address" ]]; then
+  warn "No se encontró un dispositivo FreeClip emparejado."
+  warn "Empareja primero: ./tools/step0.sh (con los audífonos en modo emparejamiento)."
+else
+  echo "  dispositivo: $address"
+  if bluetoothctl info "$address" 2>/dev/null | grep -q 'Bonded: yes'; then
+    echo "  ok: bonded"
+  else
+    warn "El dispositivo no está bonded; el daemon reconectará pero SPP puede fallar."
+  fi
+fi
+
+say "Instalando la unidad de systemd de usuario"
+mkdir -p "$UNIT_DIR"
+sed "s|%h/.config/omarchy/plugins/io.github.victornfws.freeclip2|$HERE|g" "$UNIT_SRC" > "$UNIT_DST"
+echo "  $UNIT_DST"
+
+say "Recargando systemd y arrancando el servicio"
+systemctl --user daemon-reload
+systemctl --user enable --now freeclip2.service
+sleep 2
+systemctl --user --no-pager --lines=5 status freeclip2.service || true
+
+say "Listo"
+cat <<'EOF'
+  El panel ya puede leer el estado. Si acabas de instalar el plugin, recuerda
+  activarlo en la barra:
+
+    omarchy plugin enable io.github.victornfws.freeclip2
+
+  Diagnóstico rápido:
+
+    systemctl --user status freeclip2.service
+    journalctl --user -u freeclip2 -n 50
+    ./daemon/freeclipd --once
+EOF

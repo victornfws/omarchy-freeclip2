@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.victornfws.freeclip2",
+  "name": "HUAWEI FreeClip 2",
+  "version": "1.0.0",
+  "author": "nfws",
+  "license": "MIT",
+  "description": "Batería por audífono y estuche, ecualizador y gestos de los HUAWEI FreeClip 2 en la barra de Omarchy.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "FreeClip 2",
+    "description": "Batería de cada audífono y del estuche, ecualizador y acciones de los gestos.",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "hideWhenDisconnected": true,
+      "iconSize": 14
+    },
+    "schema": [
+      {
+        "key": "hideWhenDisconnected",
+        "type": "boolean",
+        "label": "Ocultar el icono cuando los audífonos no están conectados",
+        "defaultValue": true
+      },
+      {
+        "key": "iconSize",
+        "type": "integer",
+        "label": "Tamaño del icono (el de los demás widgets es 12)",
+        "min": 12,
+        "max": 24,
+        "step": 1,
+        "defaultValue": 14
+      }
+    ]
+  }
+}

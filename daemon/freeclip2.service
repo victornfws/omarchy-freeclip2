@@ -1,0 +1,15 @@
+[Unit]
+Description=HUAWEI FreeClip 2 daemon (plugin de Omarchy)
+Documentation=https://github.com/nfws/omarchy-freeclip2
+After=bluetooth.service pipewire.service wireplumber.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=%h/.config/omarchy/plugins/io.github.victornfws.freeclip2/daemon/freeclipd
+Environment=FREECLIP2_POLL=30
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
