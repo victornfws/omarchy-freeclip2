@@ -32,7 +32,7 @@ La sección de gestos está plegada por defecto: son seis filas y, desplegadas, 
 ## Instalación
 
 ```bash
-omarchy plugin add <url-de-este-repo> --enable
+omarchy plugin add https://github.com/victornfws/omarchy-freeclip2 --enable
 cd ~/.config/omarchy/plugins/io.github.victornfws.freeclip2
 ./setup
 ```
