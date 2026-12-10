@@ -1,6 +1,7 @@
 [Unit]
+X-Omarchy-Plugin-ID=io.github.victornfws.freeclip2
 Description=HUAWEI FreeClip 2 daemon (plugin de Omarchy)
-Documentation=https://github.com/nfws/omarchy-freeclip2
+Documentation=https://github.com/victornfws/omarchy-freeclip2
 After=bluetooth.service pipewire.service wireplumber.service
 Wants=bluetooth.service
 

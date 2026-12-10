@@ -9,6 +9,20 @@ SOCKET="${XDG_RUNTIME_DIR:-/tmp}/freeclip2.sock"
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
+say "Comprobando la propiedad del servicio"
+if [[ -e "$UNIT" || -L "$UNIT" ]]; then
+  if [[ ! -f "$UNIT" ]] || ! grep -Fxq "X-Omarchy-Plugin-ID=io.github.victornfws.freeclip2" "$UNIT"; then
+    echo "La unidad existente no pertenece a esta instalación." >&2
+    echo "No se eliminará ni se detendrá el servicio." >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -f "$UNIT" ]]; then
+  echo "No hay una unidad local identificable. No se modificará systemd." >&2
+  exit 1
+fi
+
 say "Parando y deshabilitando el servicio"
 if systemctl --user list-unit-files freeclip2.service >/dev/null 2>&1; then
   systemctl --user disable --now freeclip2.service || true

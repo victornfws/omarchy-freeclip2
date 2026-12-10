@@ -6,7 +6,7 @@
 # encarga este script.
 #
 # Uso:  ./setup
-#       ./setup --autostart     # además lo arranca ya (por defecto: sí)
+# El servicio se habilita y arranca automáticamente.
 
 set -euo pipefail
 
@@ -70,6 +70,22 @@ fi
 
 say "Instalando la unidad de systemd de usuario"
 mkdir -p "$UNIT_DIR"
+
+if [[ -e "$UNIT_DST" || -L "$UNIT_DST" ]]; then
+  if [[ ! -f "$UNIT_DST" ]] || ! grep -Fxq "X-Omarchy-Plugin-ID=io.github.victornfws.freeclip2" "$UNIT_DST"; then
+    warn "Ya existe una unidad freeclip2.service que no coincide con este plugin."
+    echo "No se modificará para evitar sobrescribir otra configuración." >&2
+    exit 1
+  fi
+
+  echo "Ya existe una unidad de este plugin."
+  read -r -p "¿Quieres reemplazarla? [s/N] " confirmacion
+  if [[ ! "$confirmacion" =~ ^[sS]$ ]]; then
+    echo "Instalación cancelada."
+    exit 0
+  fi
+fi
+
 sed "s|%h/.config/omarchy/plugins/io.github.victornfws.freeclip2|$HERE|g" "$UNIT_SRC" > "$UNIT_DST"
 echo "  $UNIT_DST"
 
