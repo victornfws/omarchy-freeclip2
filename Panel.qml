@@ -36,7 +36,7 @@ Panel {
   readonly property var deviceSettings: fc.settings
   readonly property var spp: fc.spp
 
-  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color fg: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color dim: Qt.darker(root.fg, 1.45)
   readonly property color dimmer: Qt.darker(root.fg, 1.7)
 
@@ -131,7 +131,7 @@ Panel {
     bar: root.bar
     text: ""
     hasVisualContent: true
-    fixedWidth: Style.space(root.iconSize + 12)
+    fixedWidth: root.bar && root.bar.vertical ? -1 : Style.space(root.iconSize + 12)
     onPressed: function () { root.toggle() }
 
     OpticalGlyph {
@@ -301,7 +301,7 @@ Panel {
               PresetButton {
                 required property var modelData
                 readonly property int slotCount: Math.max(1, root.presets.length)
-                width: (parent.width - (slotCount - 1) * parent.spacing) / slotCount
+                width: (presetRow.width - (slotCount - 1) * presetRow.spacing) / slotCount
                 text: Model.shortPreset(modelData.label)
                 current: modelData.id === root.currentPreset
                 onPicked: fc.setEq(modelData.id)
