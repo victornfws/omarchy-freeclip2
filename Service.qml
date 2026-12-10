@@ -15,7 +15,7 @@ Item {
     return base.replace(/\/$/, "") + "/freeclip2.sock"
   }
 
-  property var state: ({})
+  property var daemonState: ({})
   property bool daemonConnected: false
   property string lastError: ""
 
@@ -23,12 +23,12 @@ Item {
   // comparar objetos enteros.
   property int revision: 0
 
-  readonly property var device: state.device || null
-  readonly property var battery: state.battery || null
-  readonly property var settings: state.settings || null
-  readonly property var inEar: state.inEar || null
-  readonly property bool autoPause: state.autoPause === true
-  readonly property var spp: state.spp || null
+  readonly property var device: daemonState.device || null
+  readonly property var battery: daemonState.battery || null
+  readonly property var settings: daemonState.settings || null
+  readonly property var inEar: daemonState.inEar || null
+  readonly property bool autoPause: daemonState.autoPause === true
+  readonly property var spp: daemonState.spp || null
   readonly property bool deviceConnected: !!(device && device.connected)
 
   Component.onCompleted: refresh()
@@ -96,7 +96,7 @@ Item {
       return
     }
     if (message.event === "state" && message.state) {
-      state = message.state
+      daemonState = message.state
       revision += 1
       return
     }
